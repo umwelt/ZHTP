@@ -19,6 +19,10 @@ use chrono;
 use hex;
 use rand::RngCore;
 use uuid::Uuid;
+use base64;
+use pqcrypto_kyber::kyber768::{self, encapsulate, decapsulate};
+use pqcrypto_traits::sign::PublicKey as _;
+use pqcrypto_traits::kem::{PublicKey as KemPublicKey, SecretKey as KemSecretKey, SharedSecret, Ciphertext as _};
 use decentralized_network::zhtp::{
     ceremony_coordinator::ZhtpCeremonyCoordinator,
     consensus_engine::ZhtpConsensusEngine,
@@ -694,6 +698,510 @@ impl ZhtpNetworkService {
                     Err(e) => (400, "application/json", serde_json::json!({"error": format!("invalid json: {e}")}).to_string())
                 }
             }
+            ("POST", "/api/crypto/generate-keypair") => {
+                #[derive(Deserialize)]
+                struct GenKeypairReq {
+                    #[serde(default)]
+                    algorithm: String,
+                }
+
+                match serde_json::from_str::<GenKeypairReq>(body_str.trim()) {
+                    Ok(_req) => {
+                        // Generate new keypair
+                        let keypair = Keypair::generate();
+                        let export = keypair.export_unencrypted();
+
+                        // Calculate address from public key hash
+                        use pqcrypto_traits::sign::PublicKey as _;
+                        let public_key_bytes = keypair.public.as_bytes();
+                        let mut hasher = Sha256::new();
+                        hasher.update(public_key_bytes);
+                        let hash = hasher.finalize();
+                        let address = format!("zh{}", hex::encode(&hash[..20]));
+
+                        let response = serde_json::json!({
+                            "success": true,
+                            "address": address,
+                            "dilithium_public_key": export.dilithium_public_b64,
+                            "dilithium_secret_key": export.dilithium_secret_b64,
+                            "kyber_public_key": export.kyber_public_b64,
+                            "kyber_secret_key": export.kyber_secret_b64,
+                            "created_at": export.created_at,
+                            "rotation_due": export.rotation_due,
+                            "version": export.version
+                        });
+
+                        (200, "application/json", response.to_string())
+                    }
+                    Err(_) => {
+                        // Even with invalid JSON, we can generate a keypair
+                        let keypair = Keypair::generate();
+                        let export = keypair.export_unencrypted();
+
+                        use pqcrypto_traits::sign::PublicKey as _;
+                        let public_key_bytes = keypair.public.as_bytes();
+                        let mut hasher = Sha256::new();
+                        hasher.update(public_key_bytes);
+                        let hash = hasher.finalize();
+                        let address = format!("zh{}", hex::encode(&hash[..20]));
+
+                        let response = serde_json::json!({
+                            "success": true,
+                            "address": address,
+                            "dilithium_public_key": export.dilithium_public_b64,
+                            "dilithium_secret_key": export.dilithium_secret_b64,
+                            "kyber_public_key": export.kyber_public_b64,
+                            "kyber_secret_key": export.kyber_secret_b64,
+                            "created_at": export.created_at,
+                            "rotation_due": export.rotation_due,
+                            "version": export.version
+                        });
+
+                        (200, "application/json", response.to_string())
+                    }
+                }
+            }
+            ("POST", "/api/wallet/create") => {
+                // Same as generate-keypair but with wallet metadata
+                let keypair = Keypair::generate();
+                let export = keypair.export_unencrypted();
+
+                use pqcrypto_traits::sign::PublicKey as _;
+                let public_key_bytes = keypair.public.as_bytes();
+                let mut hasher = Sha256::new();
+                hasher.update(public_key_bytes);
+                let hash = hasher.finalize();
+                let address = format!("zh{}", hex::encode(&hash[..20]));
+
+                let response = serde_json::json!({
+                    "success": true,
+                    "wallet_address": address,
+                    "public_key": export.dilithium_public_b64,
+                    "secret_key": export.dilithium_secret_b64,
+                    "kyber_public_key": export.kyber_public_b64,
+                    "kyber_secret_key": export.kyber_secret_b64,
+                    "balance": 0,
+                    "network": "local-testnet",
+                    "quantum_resistant": true,
+                    "algorithm": "Dilithium5+Kyber768"
+                });
+
+                (200, "application/json", response.to_string())
+            }
+            ("GET", "/api/wallet/balance") => {
+                if let Some(addr) = q_map.get("address") {
+                    // TODO: Implement actual balance lookup from account state
+                    // For now, return mock balance
+                    let response = serde_json::json!({
+                        "success": true,
+                        "address": addr,
+                        "balance": 0,
+                        "currency": "ZHTP"
+                    });
+                    (200, "application/json", response.to_string())
+                } else {
+                    (400, "application/json", serde_json::json!({"error": "missing address parameter"}).to_string())
+                }
+            }
+            ("POST", "/api/dns/register") => {
+                #[derive(Deserialize)]
+                struct DnsRegisterReq {
+                    domain: String,
+                    owner_public_key: String,
+                    owner_secret_key: String,
+                    #[serde(default)]
+                    addresses: Vec<String>,
+                    #[serde(default)]
+                    content_hash: String,
+                }
+
+                // Simplified version - just use the keys from identity.json
+                match serde_json::from_str::<DnsRegisterReq>(body_str.trim()) {
+                    Ok(req) => {
+                        // Parse addresses or use default
+                        let addrs = if req.addresses.is_empty() {
+                            vec!["127.0.0.1:7000".parse().unwrap()]
+                        } else {
+                            req.addresses.iter().filter_map(|a| a.parse().ok()).collect()
+                        };
+
+                        // Parse content hash or use zeros
+                        let content_hash_bytes = [0u8; 32];
+
+                        // Create keypair export and import
+                        use base64::Engine;
+                        use pqcrypto_traits::kem::{PublicKey as KPubKey, SecretKey as KSecKey};
+                        let engine = base64::prelude::BASE64_STANDARD;
+
+                        // Generate temporary Kyber keys
+                        let (kyber_pk, kyber_sk) = kyber768::keypair();
+
+                        let keypair_export = decentralized_network::zhtp::crypto::KeypairExport {
+                            dilithium_public_b64: req.owner_public_key.clone(),
+                            kyber_public_b64: engine.encode(kyber_pk.as_bytes()),
+                            dilithium_secret_b64: req.owner_secret_key.clone(),
+                            kyber_secret_b64: engine.encode(kyber_sk.as_bytes()),
+                            created_at: std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .unwrap()
+                                .as_secs(),
+                            rotation_due: std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .unwrap()
+                                .as_secs() + 86400,
+                            version: 1,
+                        };
+
+                        match Keypair::import_unencrypted(&keypair_export) {
+                            Ok(owner_keypair) => {
+                                // Register domain
+                                let dns = dns_service.clone();
+                                match tokio::task::block_in_place(|| {
+                                    tokio::runtime::Handle::current().block_on(async {
+                                        dns.write().await.register_domain(
+                                            req.domain.clone(),
+                                            addrs,
+                                            &owner_keypair,
+                                            content_hash_bytes,
+                                        ).await
+                                    })
+                                }) {
+                                    Ok(_) => {
+                                        let response = serde_json::json!({
+                                            "success": true,
+                                            "domain": req.domain,
+                                            "message": "Domain registered successfully"
+                                        });
+                                        (200, "application/json", response.to_string())
+                                    }
+                                    Err(e) => {
+                                        (500, "application/json",
+                                            serde_json::json!({"error": format!("registration failed: {}", e)}).to_string())
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                (400, "application/json",
+                                    serde_json::json!({"error": format!("failed to import keypair: {}", e)}).to_string())
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        (400, "application/json",
+                            serde_json::json!({"error": format!("invalid json: {}", e)}).to_string())
+                    }
+                }
+            }
+            ("POST", "/api/crypto/encrypt") => {
+                #[derive(Deserialize)]
+                struct EncryptReq {
+                    plaintext: String,  // Base64 encoded
+                    recipient_kyber_public_key: String,  // Base64 encoded
+                }
+
+                use base64::Engine;
+                use pqcrypto_traits::kem::PublicKey as KemPubKey;
+                let engine = base64::prelude::BASE64_STANDARD;
+
+                match serde_json::from_str::<EncryptReq>(body_str.trim()) {
+                    Ok(req) => {
+                        // Decode and process all inputs
+                        let result = (|| -> Result<(String, String), String> {
+                            let plaintext = engine.decode(&req.plaintext)
+                                .map_err(|e| format!("invalid plaintext base64: {}", e))?;
+
+                            let kyber_pk_bytes = engine.decode(&req.recipient_kyber_public_key)
+                                .map_err(|e| format!("invalid kyber public key base64: {}", e))?;
+
+                            let kyber_public = kyber768::PublicKey::from_bytes(&kyber_pk_bytes)
+                                .map_err(|_| "invalid Kyber public key format".to_string())?;
+
+                            // Encapsulate and encrypt
+                            let (shared_secret, ciphertext) = kyber768::encapsulate(&kyber_public);
+                            let temp_keypair = Keypair::generate();
+                            let encrypted_data = temp_keypair.encrypt_data(&plaintext, shared_secret.as_bytes())
+                                .map_err(|e| format!("encryption failed: {}", e))?;
+
+                            Ok((engine.encode(&encrypted_data), engine.encode(ciphertext.as_bytes())))
+                        })();
+
+                        match result {
+                            Ok((ciphertext_b64, kyber_ct_b64)) => {
+                                let response = serde_json::json!({
+                                    "success": true,
+                                    "ciphertext": ciphertext_b64,
+                                    "kyber_ciphertext": kyber_ct_b64,
+                                    "algorithm": "kyber768+chacha20poly1305"
+                                });
+                                (200, "application/json", response.to_string())
+                            }
+                            Err(e) => {
+                                (400, "application/json", serde_json::json!({"error": e}).to_string())
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        (400, "application/json",
+                            serde_json::json!({"error": format!("invalid json: {}", e)}).to_string())
+                    }
+                }
+            }
+            ("POST", "/api/crypto/decrypt") => {
+                #[derive(Deserialize)]
+                struct DecryptReq {
+                    ciphertext: String,  // Base64 encoded
+                    kyber_ciphertext: String,  // Base64 encoded
+                    kyber_secret_key: String,  // Base64 encoded
+                }
+
+                use base64::Engine;
+                use pqcrypto_traits::kem::SecretKey as KemSecKey;
+                let engine = base64::prelude::BASE64_STANDARD;
+
+                match serde_json::from_str::<DecryptReq>(body_str.trim()) {
+                    Ok(req) => {
+                        let result = (|| -> Result<String, String> {
+                            let ciphertext = engine.decode(&req.ciphertext)
+                                .map_err(|e| format!("invalid ciphertext base64: {}", e))?;
+
+                            let kyber_ct_bytes = engine.decode(&req.kyber_ciphertext)
+                                .map_err(|e| format!("invalid kyber ciphertext base64: {}", e))?;
+
+                            let kyber_ct = kyber768::Ciphertext::from_bytes(&kyber_ct_bytes)
+                                .map_err(|_| "invalid Kyber ciphertext format".to_string())?;
+
+                            let kyber_sk_bytes = engine.decode(&req.kyber_secret_key)
+                                .map_err(|e| format!("invalid kyber secret key base64: {}", e))?;
+
+                            let kyber_secret = kyber768::SecretKey::from_bytes(&kyber_sk_bytes)
+                                .map_err(|_| "invalid Kyber secret key format".to_string())?;
+
+                            // Decapsulate and decrypt
+                            let shared_secret = kyber768::decapsulate(&kyber_ct, &kyber_secret);
+                            let temp_keypair = Keypair::generate();
+                            let plaintext = temp_keypair.decrypt_data(&ciphertext, shared_secret.as_bytes())
+                                .map_err(|e| format!("decryption failed: {}", e))?;
+
+                            Ok(engine.encode(&plaintext))
+                        })();
+
+                        match result {
+                            Ok(plaintext_b64) => {
+                                let response = serde_json::json!({
+                                    "success": true,
+                                    "plaintext": plaintext_b64
+                                });
+                                (200, "application/json", response.to_string())
+                            }
+                            Err(e) => {
+                                (400, "application/json", serde_json::json!({"error": e}).to_string())
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        (400, "application/json",
+                            serde_json::json!({"error": format!("invalid json: {}", e)}).to_string())
+                    }
+                }
+            }
+            // ZK Proof Generation
+            ("POST", "/api/zk/generate-proof") => {
+                #[derive(Deserialize)]
+                struct GenerateProofReq {
+                    circuit_type: String,  // "stake" or "private_transfer"
+                    // For stake proof
+                    #[serde(default)]
+                    stake_amount: u64,
+                    #[serde(default)]
+                    min_stake: u64,
+                    // For private transfer
+                    #[serde(default)]
+                    sender_balance: u64,
+                    #[serde(default)]
+                    transfer_amount: u64,
+                    #[serde(default)]
+                    recipient_nullifier: String,  // hex or base64
+                    secret_nonce: String,  // hex or base64 encoded [u8; 32]
+                }
+
+                use base64::Engine;
+                let engine = base64::prelude::BASE64_STANDARD;
+
+                match serde_json::from_str::<GenerateProofReq>(body_str.trim()) {
+                    Ok(req) => {
+                        let result = (|| -> Result<decentralized_network::zhtp::zk_proofs::ZkProof, String> {
+                            // Parse secret nonce
+                            let nonce_bytes = if req.secret_nonce.len() == 64 {
+                                // Hex encoded
+                                hex::decode(&req.secret_nonce)
+                                    .map_err(|e| format!("invalid hex nonce: {}", e))?
+                            } else {
+                                // Base64 encoded
+                                engine.decode(&req.secret_nonce)
+                                    .map_err(|e| format!("invalid base64 nonce: {}", e))?
+                            };
+
+                            if nonce_bytes.len() != 32 {
+                                return Err(format!("nonce must be 32 bytes, got {}", nonce_bytes.len()));
+                            }
+                            let mut nonce = [0u8; 32];
+                            nonce.copy_from_slice(&nonce_bytes);
+
+                            // Create ZK engine
+                            let zk_engine = decentralized_network::zhtp::zk_proofs::ZkEngine::new();
+
+                            // Generate proof based on circuit type
+                            let proof = match req.circuit_type.as_str() {
+                                "stake" => {
+                                    tokio::task::block_in_place(|| {
+                                        tokio::runtime::Handle::current().block_on(async {
+                                            zk_engine.generate_stake_proof(
+                                                req.stake_amount,
+                                                req.min_stake,
+                                                &nonce
+                                            ).await
+                                        })
+                                    }).map_err(|e| format!("stake proof generation failed: {}", e))?
+                                }
+                                "private_transfer" => {
+                                    // Parse recipient nullifier
+                                    let nullifier_bytes = if req.recipient_nullifier.len() == 64 {
+                                        hex::decode(&req.recipient_nullifier)
+                                            .map_err(|e| format!("invalid hex nullifier: {}", e))?
+                                    } else {
+                                        engine.decode(&req.recipient_nullifier)
+                                            .map_err(|e| format!("invalid base64 nullifier: {}", e))?
+                                    };
+
+                                    if nullifier_bytes.len() != 32 {
+                                        return Err(format!("nullifier must be 32 bytes, got {}", nullifier_bytes.len()));
+                                    }
+                                    let mut nullifier = [0u8; 32];
+                                    nullifier.copy_from_slice(&nullifier_bytes);
+
+                                    tokio::task::block_in_place(|| {
+                                        tokio::runtime::Handle::current().block_on(async {
+                                            zk_engine.generate_private_transfer_proof(
+                                                req.sender_balance,
+                                                req.transfer_amount,
+                                                &nullifier,
+                                                &nonce
+                                            ).await
+                                        })
+                                    }).map_err(|e| format!("transfer proof generation failed: {}", e))?
+                                }
+                                _ => return Err(format!("unsupported circuit type: {}", req.circuit_type))
+                            };
+
+                            Ok(proof)
+                        })();
+
+                        match result {
+                            Ok(proof) => {
+                                let response = serde_json::json!({
+                                    "success": true,
+                                    "proof": {
+                                        "circuit_id": proof.circuit_id,
+                                        "proof_data": engine.encode(&proof.proof_data),
+                                        "public_inputs": proof.public_inputs,
+                                        "verification_key_hash": engine.encode(&proof.verification_key_hash)
+                                    }
+                                });
+                                (200, "application/json", response.to_string())
+                            }
+                            Err(e) => {
+                                (400, "application/json",
+                                    serde_json::json!({"error": e}).to_string())
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        (400, "application/json",
+                            serde_json::json!({"error": format!("invalid json: {}", e)}).to_string())
+                    }
+                }
+            }
+
+            // ZK Proof Verification
+            ("POST", "/api/zk/verify-proof") => {
+                #[derive(Deserialize)]
+                struct VerifyProofReq {
+                    circuit_id: String,
+                    proof_data: String,  // base64
+                    public_inputs: Vec<u64>,
+                    verification_key_hash: String,  // base64
+                    // Optional parameters for verification
+                    #[serde(default)]
+                    min_stake: Option<u64>,  // For stake proofs
+                }
+
+                use base64::Engine;
+                let engine = base64::prelude::BASE64_STANDARD;
+
+                match serde_json::from_str::<VerifyProofReq>(body_str.trim()) {
+                    Ok(req) => {
+                        let result = (|| -> Result<bool, String> {
+                            // Decode proof components
+                            let proof_data = engine.decode(&req.proof_data)
+                                .map_err(|e| format!("invalid proof_data base64: {}", e))?;
+                            let verification_key_hash = engine.decode(&req.verification_key_hash)
+                                .map_err(|e| format!("invalid vk_hash base64: {}", e))?;
+
+                            // Reconstruct ZkProof
+                            let proof = decentralized_network::zhtp::zk_proofs::ZkProof {
+                                circuit_id: req.circuit_id.clone(),
+                                proof_data,
+                                public_inputs: req.public_inputs.clone(),
+                                verification_key_hash,
+                            };
+
+                            // Create ZK engine
+                            let zk_engine = decentralized_network::zhtp::zk_proofs::ZkEngine::new();
+
+                            // Verify based on circuit type
+                            let is_valid = match req.circuit_id.as_str() {
+                                "consensus_stake_proof" => {
+                                    let min_stake = req.min_stake.ok_or("min_stake required for stake proof verification")?;
+                                    tokio::task::block_in_place(|| {
+                                        tokio::runtime::Handle::current().block_on(async {
+                                            zk_engine.verify_stake_proof(&proof, min_stake).await
+                                        })
+                                    }).map_err(|e| format!("stake proof verification failed: {}", e))?
+                                }
+                                "private_transfer" => {
+                                    tokio::task::block_in_place(|| {
+                                        tokio::runtime::Handle::current().block_on(async {
+                                            zk_engine.verify_private_transfer_proof(&proof).await
+                                        })
+                                    }).map_err(|e| format!("transfer proof verification failed: {}", e))?
+                                }
+                                _ => return Err(format!("unsupported circuit type: {}", req.circuit_id))
+                            };
+
+                            Ok(is_valid)
+                        })();
+
+                        match result {
+                            Ok(is_valid) => {
+                                let response = serde_json::json!({
+                                    "success": true,
+                                    "valid": is_valid
+                                });
+                                (200, "application/json", response.to_string())
+                            }
+                            Err(e) => {
+                                (400, "application/json",
+                                    serde_json::json!({"error": e}).to_string())
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        (400, "application/json",
+                            serde_json::json!({"error": format!("invalid json: {}", e)}).to_string())
+                    }
+                }
+            }
+
             ("GET", "/") => (200, "text/plain", "ZHTP node online".into()),
             _ => (404, "application/json", serde_json::json!({"error":"not found"}).to_string()),
         };
