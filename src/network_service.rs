@@ -216,6 +216,12 @@ pub struct StoredMessage {
     pub zk_identity: String,
     pub ceremony_validated: bool,
     pub network_route: String,
+    #[serde(default)]
+    pub read: bool,
+    #[serde(default)]
+    pub labels: Vec<String>,
+    #[serde(default)]
+    pub subject_hint: String,  // Unencrypted subject for search (optional)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -737,7 +743,21 @@ impl ZhtpNetworkService {
                         match Self::send_secure_message(&node, &dns_service, &mreq.from, &mreq.to, &mreq.content, &mreq.zk_identity, &id).await {
                             Ok(_) => {
                                 let mut store = message_store.write().await;
-                                store.push(StoredMessage { id: id.clone(), from: mreq.from, to: mreq.to, encrypted_content: "<encrypted>".into(), timestamp: chrono::Utc::now().timestamp(), encryption_algorithm:"chacha20poly1305".into(), signature_algorithm:"ed25519".into(), zk_identity: mreq.zk_identity, ceremony_validated:false, network_route:"direct".into() });
+                                store.push(StoredMessage {
+                                    id: id.clone(),
+                                    from: mreq.from,
+                                    to: mreq.to,
+                                    encrypted_content: "<encrypted>".into(),
+                                    timestamp: chrono::Utc::now().timestamp(),
+                                    encryption_algorithm:"chacha20poly1305".into(),
+                                    signature_algorithm:"ed25519".into(),
+                                    zk_identity: mreq.zk_identity,
+                                    ceremony_validated:false,
+                                    network_route:"direct".into(),
+                                    read: false,
+                                    labels: vec![],
+                                    subject_hint: "".into(),
+                                });
                                 (200, "application/json", serde_json::json!({"status":"sent","id":id}).to_string())
                             }
                             Err(e) => (500, "application/json", serde_json::json!({"error": e.to_string()}).to_string())
@@ -1306,6 +1326,9 @@ impl ZhtpNetworkService {
                                 zk_identity: "".into(),
                                 ceremony_validated: false,
                                 network_route: format!("kyber_ct:{}", engine.encode(kyber_ct.as_bytes())),
+                                read: false,
+                                labels: vec![],
+                                subject_hint: req.subject.clone(),
                             };
 
                             tokio::task::block_in_place(|| {
@@ -1557,6 +1580,9 @@ impl ZhtpNetworkService {
                                 zk_identity: engine.encode(&proof.proof_data),
                                 ceremony_validated: false,
                                 network_route: format!("kyber_ct:{}", engine.encode(kyber_ct.as_bytes())),
+                                read: false,
+                                labels: vec!["anonymous".to_string()],
+                                subject_hint: req.subject.clone(),
                             };
 
                             tokio::task::block_in_place(|| {
@@ -1846,6 +1872,371 @@ impl ZhtpNetworkService {
                         "created_at": export.created_at,
                         "rotation_due": export.rotation_due
                     }).to_string())
+            }
+
+            // ===== ENHANCED MAIL FEATURES =====
+
+            // Search messages
+            ("GET", "/api/mail/search") => {
+                let query_params = if let Some(q) = cleaned_path.split('?').nth(1) {
+                    q.split('&').filter_map(|p| {
+                        let mut parts = p.split('=');
+                        Some((parts.next()?, parts.next()?))
+                    }).collect::<std::collections::HashMap<_, _>>()
+                } else {
+                    std::collections::HashMap::new()
+                };
+
+                let query = query_params.get("q").map(|s| s.to_lowercase()).unwrap_or_default();
+                let label = query_params.get("label");
+
+                let messages = tokio::task::block_in_place(|| {
+                    tokio::runtime::Handle::current().block_on(async {
+                        let store = message_store.read().await;
+                        store.iter()
+                            .filter(|m| {
+                                let matches_query = query.is_empty() ||
+                                    m.from.to_lowercase().contains(&query) ||
+                                    m.to.to_lowercase().contains(&query) ||
+                                    m.subject_hint.to_lowercase().contains(&query);
+
+                                let matches_label = label.map(|l| m.labels.contains(&l.to_string())).unwrap_or(true);
+
+                                matches_query && matches_label
+                            })
+                            .map(|m| serde_json::json!({
+                                "id": m.id,
+                                "from": m.from,
+                                "to": m.to,
+                                "subject_hint": m.subject_hint,
+                                "timestamp": m.timestamp,
+                                "read": m.read,
+                                "labels": m.labels
+                            }))
+                            .collect::<Vec<_>>()
+                    })
+                });
+
+                (200, "application/json",
+                    serde_json::json!({"success": true, "messages": messages}).to_string())
+            }
+
+            // Mark message as read
+            ("POST", "/api/mail/mark-read") => {
+                #[derive(Deserialize)]
+                struct MarkReadReq {
+                    message_id: String,
+                    read: bool,
+                }
+
+                match serde_json::from_str::<MarkReadReq>(body_str.trim()) {
+                    Ok(req) => {
+                        let updated = tokio::task::block_in_place(|| {
+                            tokio::runtime::Handle::current().block_on(async {
+                                let mut store = message_store.write().await;
+                                if let Some(msg) = store.iter_mut().find(|m| m.id == req.message_id) {
+                                    msg.read = req.read;
+                                    true
+                                } else {
+                                    false
+                                }
+                            })
+                        });
+
+                        if updated {
+                            (200, "application/json",
+                                serde_json::json!({"success": true}).to_string())
+                        } else {
+                            (404, "application/json",
+                                serde_json::json!({"error": "message not found"}).to_string())
+                        }
+                    }
+                    Err(e) => {
+                        (400, "application/json",
+                            serde_json::json!({"error": format!("invalid json: {}", e)}).to_string())
+                    }
+                }
+            }
+
+            // List all drafts
+            ("GET", "/api/mail/drafts") => {
+                let drafts = tokio::task::block_in_place(|| {
+                    tokio::runtime::Handle::current().block_on(async {
+                        let store = drafts_store.read().await;
+                        store.iter().cloned().collect::<Vec<_>>()
+                    })
+                });
+
+                (200, "application/json",
+                    serde_json::json!({"success": true, "drafts": drafts}).to_string())
+            }
+
+            // Update draft
+            _ if cleaned_path.starts_with("/api/mail/draft/") && method == "PUT" => {
+                let draft_id = cleaned_path.trim_start_matches("/api/mail/draft/");
+
+                #[derive(Deserialize)]
+                struct UpdateDraftReq {
+                    to: String,
+                    subject: String,
+                    content: String,
+                }
+
+                match serde_json::from_str::<UpdateDraftReq>(body_str.trim()) {
+                    Ok(req) => {
+                        let updated = tokio::task::block_in_place(|| {
+                            tokio::runtime::Handle::current().block_on(async {
+                                let mut store = drafts_store.write().await;
+                                if let Some(draft) = store.iter_mut().find(|d| d.id == draft_id) {
+                                    draft.to = req.to;
+                                    draft.subject = req.subject;
+                                    draft.content = req.content;
+                                    draft.updated_at = chrono::Utc::now().timestamp();
+                                    true
+                                } else {
+                                    false
+                                }
+                            })
+                        });
+
+                        if updated {
+                            (200, "application/json",
+                                serde_json::json!({"success": true}).to_string())
+                        } else {
+                            (404, "application/json",
+                                serde_json::json!({"error": "draft not found"}).to_string())
+                        }
+                    }
+                    Err(e) => {
+                        (400, "application/json",
+                            serde_json::json!({"error": format!("invalid json: {}", e)}).to_string())
+                    }
+                }
+            }
+
+            // Delete draft
+            _ if cleaned_path.starts_with("/api/mail/draft/") && method == "DELETE" => {
+                let draft_id = cleaned_path.trim_start_matches("/api/mail/draft/");
+
+                let deleted = tokio::task::block_in_place(|| {
+                    tokio::runtime::Handle::current().block_on(async {
+                        let mut store = drafts_store.write().await;
+                        if let Some(pos) = store.iter().position(|d| d.id == draft_id) {
+                            store.remove(pos);
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                });
+
+                if deleted {
+                    (200, "application/json",
+                        serde_json::json!({"success": true}).to_string())
+                } else {
+                    (404, "application/json",
+                        serde_json::json!({"error": "draft not found"}).to_string())
+                }
+            }
+
+            // Forward message
+            ("POST", "/api/mail/forward") => {
+                #[derive(Deserialize)]
+                struct ForwardReq {
+                    message_id: String,
+                    to: String,
+                    recipient_kyber_public_key: String,
+                    #[serde(default)]
+                    additional_comment: String,
+                }
+
+                use base64::Engine;
+                let engine = base64::prelude::BASE64_STANDARD;
+
+                match serde_json::from_str::<ForwardReq>(body_str.trim()) {
+                    Ok(req) => {
+                        let result = (|| -> Result<String, String> {
+                            // Get original message
+                            let original_msg = tokio::task::block_in_place(|| {
+                                tokio::runtime::Handle::current().block_on(async {
+                                    let store = message_store.read().await;
+                                    store.iter().find(|m| m.id == req.message_id).cloned()
+                                })
+                            }).ok_or("message not found".to_string())?;
+
+                            let sender_kp = node.get_keypair();
+
+                            // Build forwarded message content
+                            let msg_content = serde_json::json!({
+                                "subject": format!("Fwd: {}", original_msg.subject_hint),
+                                "body": format!("---------- Forwarded message ---------\n{}", req.additional_comment),
+                                "original_message_id": original_msg.id,
+                                "original_from": original_msg.from,
+                                "original_timestamp": original_msg.timestamp,
+                                "timestamp": chrono::Utc::now().timestamp()
+                            }).to_string();
+
+                            // Encrypt for new recipient
+                            let plaintext_bytes = msg_content.as_bytes();
+                            let kyber_pk_bytes = engine.decode(&req.recipient_kyber_public_key)
+                                .map_err(|e| format!("invalid kyber key: {}", e))?;
+
+                            let recipient_kyber_pk = kyber768::PublicKey::from_bytes(&kyber_pk_bytes)
+                                .map_err(|_| "invalid Kyber public key format".to_string())?;
+
+                            let (shared_secret, kyber_ct) = kyber768::encapsulate(&recipient_kyber_pk);
+                            let encrypted_data = sender_kp.encrypt_data(plaintext_bytes, shared_secret.as_bytes())
+                                .map_err(|e| format!("encryption failed: {}", e))?;
+
+                            // Store forwarded message
+                            let msg_id = Uuid::new_v4().to_string();
+                            let stored_msg = StoredMessage {
+                                id: msg_id.clone(),
+                                from: format!("zh{}", hex::encode(&sender_kp.public.as_bytes()[..20])),
+                                to: req.to,
+                                encrypted_content: engine.encode(&encrypted_data),
+                                timestamp: chrono::Utc::now().timestamp(),
+                                encryption_algorithm: "kyber768+chacha20poly1305".into(),
+                                signature_algorithm: "dilithium5".into(),
+                                zk_identity: "".into(),
+                                ceremony_validated: false,
+                                network_route: format!("kyber_ct:{}", engine.encode(kyber_ct.as_bytes())),
+                                read: false,
+                                labels: vec!["forwarded".to_string()],
+                                subject_hint: format!("Fwd: {}", original_msg.subject_hint),
+                            };
+
+                            tokio::task::block_in_place(|| {
+                                tokio::runtime::Handle::current().block_on(async {
+                                    let mut store = message_store.write().await;
+                                    store.push(stored_msg);
+                                })
+                            });
+
+                            Ok(msg_id)
+                        })();
+
+                        match result {
+                            Ok(msg_id) => {
+                                (200, "application/json",
+                                    serde_json::json!({"success": true, "message_id": msg_id}).to_string())
+                            }
+                            Err(e) => {
+                                (400, "application/json",
+                                    serde_json::json!({"error": e}).to_string())
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        (400, "application/json",
+                            serde_json::json!({"error": format!("invalid json: {}", e)}).to_string())
+                    }
+                }
+            }
+
+            // Mailbox statistics
+            ("GET", "/api/mail/stats") => {
+                let stats = tokio::task::block_in_place(|| {
+                    tokio::runtime::Handle::current().block_on(async {
+                        let msg_store = message_store.read().await;
+                        let draft_store = drafts_store.read().await;
+                        let contact_store = contacts_store.read().await;
+
+                        let total_messages = msg_store.len();
+                        let unread_messages = msg_store.iter().filter(|m| !m.read).count();
+                        let anonymous_messages = msg_store.iter().filter(|m| m.from == "anonymous").count();
+                        let total_drafts = draft_store.len();
+                        let total_contacts = contact_store.len();
+
+                        serde_json::json!({
+                            "total_messages": total_messages,
+                            "unread_messages": unread_messages,
+                            "anonymous_messages": anonymous_messages,
+                            "total_drafts": total_drafts,
+                            "total_contacts": total_contacts
+                        })
+                    })
+                });
+
+                (200, "application/json",
+                    serde_json::json!({"success": true, "stats": stats}).to_string())
+            }
+
+            // Decrypt message with provided keys
+            ("POST", "/api/mail/decrypt") => {
+                #[derive(Deserialize)]
+                struct DecryptMessageReq {
+                    message_id: String,
+                    kyber_secret_key: String,  // base64
+                }
+
+                use base64::Engine;
+                let engine = base64::prelude::BASE64_STANDARD;
+
+                match serde_json::from_str::<DecryptMessageReq>(body_str.trim()) {
+                    Ok(req) => {
+                        let result = (|| -> Result<String, String> {
+                            // Get message
+                            let message = tokio::task::block_in_place(|| {
+                                tokio::runtime::Handle::current().block_on(async {
+                                    let store = message_store.read().await;
+                                    store.iter().find(|m| m.id == req.message_id).cloned()
+                                })
+                            }).ok_or("message not found".to_string())?;
+
+                            // Extract Kyber ciphertext from network_route
+                            let kyber_ct_b64 = message.network_route
+                                .strip_prefix("kyber_ct:")
+                                .ok_or("invalid network_route format".to_string())?;
+
+                            // Decode components
+                            let encrypted_content = engine.decode(&message.encrypted_content)
+                                .map_err(|e| format!("invalid encrypted_content: {}", e))?;
+
+                            let kyber_ct_bytes = engine.decode(kyber_ct_b64)
+                                .map_err(|e| format!("invalid kyber ciphertext: {}", e))?;
+
+                            let kyber_sk_bytes = engine.decode(&req.kyber_secret_key)
+                                .map_err(|e| format!("invalid kyber secret key: {}", e))?;
+
+                            // Reconstruct Kyber types
+                            let kyber_ct = kyber768::Ciphertext::from_bytes(&kyber_ct_bytes)
+                                .map_err(|_| "invalid Kyber ciphertext format".to_string())?;
+
+                            let kyber_sk = kyber768::SecretKey::from_bytes(&kyber_sk_bytes)
+                                .map_err(|_| "invalid Kyber secret key format".to_string())?;
+
+                            // Decapsulate shared secret
+                            let shared_secret = kyber768::decapsulate(&kyber_ct, &kyber_sk);
+
+                            // Decrypt message
+                            let kp = node.get_keypair();
+                            let plaintext = kp.decrypt_data(&encrypted_content, shared_secret.as_bytes())
+                                .map_err(|e| format!("decryption failed: {}", e))?;
+
+                            // Parse JSON to extract message body
+                            let plaintext_str = String::from_utf8(plaintext)
+                                .map_err(|e| format!("invalid UTF-8: {}", e))?;
+
+                            Ok(plaintext_str)
+                        })();
+
+                        match result {
+                            Ok(decrypted) => {
+                                (200, "application/json",
+                                    serde_json::json!({"success": true, "decrypted_message": decrypted}).to_string())
+                            }
+                            Err(e) => {
+                                (400, "application/json",
+                                    serde_json::json!({"error": e}).to_string())
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        (400, "application/json",
+                            serde_json::json!({"error": format!("invalid json: {}", e)}).to_string())
+                    }
+                }
             }
 
             ("GET", "/") => (200, "text/plain", "ZHTP node online".into()),
