@@ -117,10 +117,10 @@ impl ProductionConfig {
     pub fn default() -> Self {
         Self {
             node: NodeConfig {
-                name: "zhtp-node-1".into(),
-                bind_address: "0.0.0.0:7000".into(),
-                p2p_address: "0.0.0.0:8000".into(),
-                public_address: "127.0.0.1:8000".into(),
+                name: std::env::var("ZHTP_NODE_NAME").unwrap_or_else(|_| "zhtp-node-1".into()),
+                bind_address: format!("0.0.0.0:{}", std::env::var("ZHTP_BIND_PORT").unwrap_or_else(|_| "7000".into())),
+                p2p_address: format!("0.0.0.0:{}", std::env::var("ZHTP_P2P_PORT").unwrap_or_else(|_| "19847".into())),
+                public_address: format!("127.0.0.1:{}", std::env::var("ZHTP_P2P_PORT").unwrap_or_else(|_| "19847".into())),
             },
             network: NetworkConfig {
                 bootstrap_nodes: vec![
@@ -138,9 +138,18 @@ impl ProductionConfig {
             storage: StorageConfig { data_dir: "./data".into(), max_storage: "10GB".into() },
             security: SecurityConfig { enable_monitoring: true, log_level: "info".into() },
             service_endpoints: ServiceEndpointsConfig {
-                zhtp_port: 7000,
-                metrics_port: 9000,
-                api_port: 8000,
+                zhtp_port: std::env::var("ZHTP_BIND_PORT")
+                    .ok()
+                    .and_then(|p| p.parse().ok())
+                    .unwrap_or(7000),
+                metrics_port: std::env::var("ZHTP_METRICS_PORT")
+                    .ok()
+                    .and_then(|p| p.parse().ok())
+                    .unwrap_or(9000),
+                api_port: std::env::var("ZHTP_API_PORT")
+                    .ok()
+                    .and_then(|p| p.parse().ok())
+                    .unwrap_or(8000),
             },
             certificate_authority: CertificateAuthorityConfig {
                 enabled: true,
